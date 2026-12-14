@@ -18,7 +18,7 @@ import re
 import tempfile
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 
 try:
     import fcntl  # POSIX
@@ -44,6 +44,8 @@ PRIORITIES = ("high", "medium", "low")
 NOTION_DEFAULTS = {"database_name": "", "database_url": "", "data_source": ""}
 NOTION_STALE_S = 30 * 60
 DEFAULT_SETTINGS = {"auto_sync": True, "interval_min": 90, "notion": NOTION_DEFAULTS}
+LOOKBACK_DAYS = 14
+EMPTY_RECORDING_S = 6 * 3600
 
 
 def ensure_dirs():
@@ -53,6 +55,16 @@ def ensure_dirs():
 
 def now_iso():
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def parse_dt(s):
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.astimezone()
 
 
 def check_date(s):
@@ -284,7 +296,7 @@ def days_index():
 
 # ---------- inbox merge ----------
 
-MEETING_FIELDS = ("title", "start", "end", "source", "url", "summary", "notes", "details")
+MEETING_FIELDS = ("title", "start", "end", "source", "url", "recording_id", "summary", "notes", "details")
 MEETING_LISTS = ("attendees", "discussed", "decisions")
 
 
@@ -317,11 +329,76 @@ def todos_taken(m, d=None):
         return True
 
 
-def _ended(d, m, at):
+def _clock(d, hhmm):
     try:
-        return datetime.fromisoformat("%sT%s" % (d, (m.get("end") or "").strip())).astimezone() <= at
+        return datetime.fromisoformat("%sT%s" % (d, (hhmm or "").strip())).astimezone()
     except ValueError:
-        return True
+        return None
+
+
+def meeting_end(d, m):
+    start, end = _clock(d, m.get("start")), _clock(d, m.get("end"))
+    if start and end and end < start:
+        end += timedelta(days=1)
+    return end
+
+
+def _ended(d, m, at):
+    end = meeting_end(d, m)
+    return end is None or end <= at
+
+
+def day_over(d):
+    return datetime.fromisoformat(check_date(d)).astimezone() + timedelta(days=1)
+
+
+def source_name(s):
+    return re.sub(r"[\s_]+", "-", str(s or "").strip().lower())
+
+
+def closes_day(d, meetings, sources, at):
+    if at is None or at < day_over(d):
+        return False
+    if "wispr-flow" not in sources and not any(has_notes(m) for m in meetings):
+        return False
+    for m in meetings:
+        if m.get("source") == "google-calendar" or has_notes(m):
+            continue
+        end = meeting_end(d, m) or day_over(d)
+        if (at - end).total_seconds() < EMPTY_RECORDING_S:
+            return False
+    return True
+
+
+def day_closed(day):
+    if "closed_at" in day:
+        return bool(day["closed_at"])
+    sources = {source_name(x) for x in day.get("sources") or []}
+    return closes_day(day["date"], day["meetings"], sources, parse_dt(day.get("synced_at")))
+
+
+def unsynced_days(today, lookback=LOOKBACK_DAYS):
+    days = [(today - timedelta(days=i)).isoformat() for i in range(lookback, 0, -1)]
+    return [d for d in days if not day_closed(load_day(d))]
+
+
+def _overlaps(d, a, b):
+    a0, a1, b0, b1 = _clock(d, a.get("start")), meeting_end(d, a), _clock(d, b.get("start")), meeting_end(d, b)
+    return bool(a0 and a1 and b0 and b1) and a0 < b1 and b0 < a1
+
+
+def _match_keys(m):
+    keys = []
+    rec = str(m.get("recording_id") or "").strip()
+    if rec:
+        keys.append(("recording", rec))
+    url = str(m.get("url") or "").strip()
+    if url:
+        keys.append(("url", url))
+    sig = _meeting_sig(m)
+    if sig[0]:
+        keys.append(("sig",) + sig)
+    return keys
 
 
 def merge_payload(payload):
@@ -331,41 +408,60 @@ def merge_payload(payload):
     its to-dos, so rewordings don't pile up and ticked or deleted ones stay put."""
     d = check_date(payload.get("date"))
     day = load_day(d)
+    prev_closed = day.get("closed_at") or (day.get("synced_at") if day_closed(day) else None)
+    now = datetime.now().astimezone()
+    at = min(parse_dt(payload.get("synced_at")) or now, now)
     old = {m["id"]: m for m in day["meetings"] if m.get("id")}
-    new, id_map = {}, {}
-    for m in payload.get("meetings") or []:
-        if not isinstance(m, dict):
-            continue
-        raw_id = m.get("id") or "%s-%s" % (d, m.get("title") or "meeting")
+    read = {source_name(x) for x in str_list(payload.get("sources")) + str_list([payload.get("source")])}
+    items = [m for m in payload.get("meetings") or [] if isinstance(m, dict)]
+    raw_ids = [m.get("id") or "%s-%s" % (d, m.get("title") or "meeting") for m in items]
+    listed = {safe_id(r) for r in raw_ids}
+    by_key = {}
+    for oid, om in old.items():
+        for k in _match_keys(om):
+            by_key.setdefault(k, oid)
+    new, id_map, remap = {}, {}, {}
+    for m, raw_id in zip(items, raw_ids):
         mid = safe_id(raw_id)
         id_map[str(raw_id)] = mid
-        rec = dict(old.get(mid, {}))
+        oid = mid if mid in old else None
+        if oid is None:
+            # The same meeting may come back under a new id (e.g. calendar first, Wispr Flow later).
+            oid = next((by_key[k] for k in _match_keys(m)
+                        if k in by_key and by_key[k] not in listed and by_key[k] not in remap), None)
+            if oid:
+                remap[oid] = mid
+                for src, dst in ((chat_path(oid), chat_path(mid)), (transcript_path(oid), transcript_path(mid))):
+                    if os.path.exists(src) and not os.path.exists(dst):
+                        os.replace(src, dst)
+        rec = dict(old.get(oid, {}))
         rec["id"] = mid
-        for k in MEETING_FIELDS:
-            if k in m:
-                rec[k] = (str(m[k]).strip() if m[k] is not None else None)
-        for k in MEETING_LISTS:
-            if k in m:
-                rec[k] = str_list(m[k])
+        keep = bool(oid) and todos_taken(old[oid], d)
+        for k in MEETING_FIELDS + MEETING_LISTS:
+            if k not in m:
+                continue
+            v = str_list(m[k]) if k in MEETING_LISTS else (str(m[k]).strip() if m[k] is not None else None)
+            if v or not (keep and rec.get(k)):
+                rec[k] = v
         transcript = m.get("transcript")
         if isinstance(transcript, str) and transcript.strip():
             write_text(transcript_path(mid), transcript.strip())
         new[mid] = rec
 
-    # The same meeting may come back under a new id (e.g. calendar first, Wispr Flow later).
-    by_sig = {_meeting_sig(m): mid for mid, m in new.items()}
-    remap = {}
+    recorded = [m for m in new.values() if m.get("source") != "google-calendar"]
     for oid, om in old.items():
-        if oid in new:
+        if oid in new or oid in remap:
             continue
-        nid = by_sig.get(_meeting_sig(om))
-        if nid:
-            remap[oid] = nid
-            for src, dst in ((chat_path(oid), chat_path(nid)), (transcript_path(oid), transcript_path(nid))):
-                if os.path.exists(src) and not os.path.exists(dst):
-                    os.replace(src, dst)
-        elif any(t.get("meeting_id") == oid for t in day["todos"]) or os.path.exists(chat_path(oid)):
+        src = source_name(om.get("source"))
+        if any(t.get("meeting_id") == oid for t in day["todos"]) or os.path.exists(chat_path(oid)):
             new[oid] = om
+        elif src and src not in read:
+            if src != "google-calendar":
+                new[oid] = om
+            elif not any(_overlaps(d, om, m) for m in recorded):
+                if "wispr-flow" in read and _ended(d, om, at):
+                    om = dict(om, notes="No Wispr Flow recording for this meeting.")
+                new[oid] = om
     for t in day["todos"]:
         if t.get("meeting_id") in remap:
             t["meeting_id"] = remap[t["meeting_id"]]
@@ -379,10 +475,6 @@ def merge_payload(payload):
         cur = dict(om, end=(new.get(nid) or om).get("end"))
         if todos_taken(cur, d):
             taken.add(nid)
-    try:
-        at = datetime.fromisoformat(str(payload.get("synced_at"))).astimezone()
-    except ValueError:
-        at = datetime.now().astimezone()
     harvest = set()
     for mid in set(id_map.values()):
         m = new[mid]
@@ -430,6 +522,12 @@ def merge_payload(payload):
         sources.add(str(payload["source"]))
     day["sources"] = sorted(sources)
     day["warnings"] = str_list(payload.get("warnings"))
+    if prev_closed:
+        day["closed_at"] = prev_closed
+    elif closes_day(d, day["meetings"], read, at):
+        day["closed_at"] = at.isoformat(timespec="seconds")
+    else:
+        day["closed_at"] = None
     save_day(day)
     return d
 
