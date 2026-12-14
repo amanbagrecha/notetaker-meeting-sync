@@ -435,6 +435,7 @@
   const MON_EN = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
   const short = s => { const d = parseD(s); return `${WD_EN[d.getDay()].slice(0, 3)}, ${MON_EN[d.getMonth()].slice(0, 3)} ${d.getDate()}`; };
   const shortNoWd = s => { const d = parseD(s); return `${MON_EN[d.getMonth()].slice(0, 3)} ${d.getDate()}`; };
+  const datesLabel = ds => ds.length > 3 ? `${shortNoWd(ds[0])} – ${shortNoWd(ds[ds.length - 1])} (${ds.length} days)` : ds.map(shortNoWd).join(", ");
   function rel(ts) {
     if (!ts) return "";
     const t = new Date(ts).getTime();
@@ -484,7 +485,7 @@
   const S = {
     booted: false, loading: false, loadedDate: null, wantDate: null, error: null,
     index: [], day: null, settings: { auto_sync: true, interval_min: 90 }, sync: { requests: [] },
-    pending: [], problems: [], syncTasks: [], starting: false,
+    pending: [], problems: [], syncTasks: [], starting: false, unsynced: [],
     nsel: new Map(), notionTasks: [], sending: false,   // to-dos picked for Notion tickets, keyed "date|id"
   };
   const C = { mode: null, date: null, mid: null, meeting: null, todos: [], transcript: "", messages: [], busy: false, stream: "", abort: null, loading: false, taskUrl: "", taskTitle: "" };
@@ -517,9 +518,9 @@
     S.wantDate = date;
     try {
       const r = await fused.runPython("./notebook.py", { date });
-      const sig = JSON.stringify([r.index, r.day, r.settings, r.problems]);
+      const sig = JSON.stringify([r.index, r.day, r.settings, r.problems, r.unsynced]);
       const same = quiet && !S.error && date === S.loadedDate && sig === S.sig;
-      Object.assign(S, { index: r.index, day: r.day, settings: r.settings, sync: r.sync, pending: r.inbox_pending, problems: r.problems, loadedDate: date, error: null, sig, attachDir: r.attach_dir || S.attachDir });
+      Object.assign(S, { index: r.index, day: r.day, settings: r.settings, sync: r.sync, pending: r.inbox_pending, problems: r.problems, unsynced: r.unsynced || [], loadedDate: date, error: null, sig, attachDir: r.attach_dir || S.attachDir });
       refreshThread();
       if (r.merged && r.merged.length) toast(`Synced ${r.merged.map(shortNoWd).join(", ")}`);
       if (same) return;
@@ -600,7 +601,7 @@
         row && (row.todos.length || row.n_meetings) && "has", pr.all && "alldone"].filter(Boolean).join(" ");
       mini += `<button class="${cls}" data-act="goto" data-date="${s}" title="${short(s)}">${d.getDate()}</button>`;
     }
-    const dates = new Set(S.index.map(r => r.date).slice(0, 20));
+    const dates = new Set(S.index.filter(r => r.n_meetings || r.todos.length).map(r => r.date).slice(0, 20));
     dates.add(today); dates.add(addDays(today, -1));
     const list = [...dates].sort().reverse().map(s => {
       const row = dayRow(s), pr = progress(row);
@@ -650,10 +651,13 @@
       const last = S.day && S.day.synced_at;
       status = last ? `<span class="dot ok"></span><span>This page synced ${esc(rel(last))}</span>` : `<span class="dot"></span><span>This page isn't synced yet</span>`;
     }
+    const un = S.unsynced;
+    const behind = un.length ? `Not synced since it ended: ${datesLabel(un)}` : "Every earlier day is synced";
     return `<div class="syncbox">
       <div class="row"><div><div class="label">Auto-sync</div><div class="sub">Calendar + Wispr Flow → Claude, every ${esc(S.settings.interval_min)} min</div></div>
-        <button class="switch" role="switch" aria-checked="${!!S.settings.auto_sync}" data-act="auto" title="Sync yesterday and today automatically while this page is open"></button></div>
+        <button class="switch" role="switch" aria-checked="${!!S.settings.auto_sync}" data-act="auto" title="Sync today and every unfinished day of the last two weeks automatically while this page is open"></button></div>
       <div class="row"><div class="status">${status}</div>${open}</div>
+      <div class="row"><div class="sub" title="${esc(un.join(", "))}">${esc(behind)}</div></div>
     </div>`;
   }
 
@@ -673,11 +677,12 @@
         <button class="tb-btn" data-act="month" data-delta="1" title="Next month">›</button>
         <span class="tb-title">${MON_EN[m - 1]} ${y}</span>`;
     }
-    const canSync = LOCAL && p.view === "notebook" && p.date <= todayISO();
+    const here = p.view === "notebook" && p.date < todayISO() && !S.unsynced.includes(p.date) ? [p.date] : [];
     const busy = S.starting || activeSync().length > 0;
+    const syncTitle = `Ask Claude to pull every meeting that isn't in the notebook yet: today${S.unsynced.length ? `, ${datesLabel(S.unsynced)}` : ""}${here.length ? ` and this page (${shortNoWd(p.date)})` : ""}`;
     return `<div class="toolbar"><div class="tabs" role="tablist">${tabs}</div>${nav}<span class="spacer"></span>
       ${S.loading ? `<span class="tb-btn" aria-live="polite">Loading…</span>` : ""}
-      ${canSync ? `<button class="btn" data-act="sync" data-date="${p.date}" ${busy ? "disabled" : ""} title="Ask Claude to pull this day's meetings from Google Calendar and Wispr Flow">${busy ? "Syncing…" : "Sync this day"}</button>` : ""}
+      ${LOCAL ? `<button class="btn" data-act="sync" data-date="${here.join(",")}" ${busy ? "disabled" : ""} title="${esc(syncTitle)}">${busy ? "Syncing…" : "Sync meetings"}</button>` : ""}
     </div>`;
   }
 
@@ -1400,10 +1405,10 @@ Question: ${q}`;
         : await fused.runPython("./sync.py", { op: "plan" }, { key: "sync" });
       if (!r.dates.length) return;
       if (!S.starting) { S.starting = true; render(); }
-      const h = await fused.tasks.create({ prompt: r.prompt, title: `Meeting sync · ${r.dates.map(shortNoWd).join(", ")}`, permissionMode: "auto", queue: false });
+      const h = await fused.tasks.create({ prompt: r.prompt, title: `Meeting sync · ${datesLabel(r.dates)}`, permissionMode: "auto", queue: false });
       fused.runPython("./sync.py", { op: "mark", request_id: r.request_id, entry_id: h.entryId }, { key: null }).catch(() => {});
       S.syncTasks = [{ key: h.key, status: "upcoming", title: "Meeting sync" }, ...S.syncTasks];
-      if (dates) toast(`Claude is syncing ${r.dates.map(shortNoWd).join(", ")} from Calendar + Wispr Flow`);
+      if (dates) toast(`Claude is syncing ${datesLabel(r.dates)} from Calendar + Wispr Flow`);
       h.done.then(() => reload());
     } catch (e) {
       toast(e.message || "Couldn't start the sync");
@@ -1637,7 +1642,7 @@ Question: ${q}`;
         fused.runPython("./chat.py", { date: C.date, meeting_id: C.mid, op: "clear" }, { key: null }).catch(() => {});
         if (S.day) { const m = S.day.meetings.find(x => x.id === C.mid); if (m) m.chat_count = 0; render(); }
         break;
-      case "sync": startSync([el.dataset.date]); break;
+      case "sync": startSync((el.dataset.date || "").split(",").filter(Boolean)); break;
       case "task": openTask(el.dataset.key, el.dataset.title || "Meeting sync"); break;
       case "retry": reload(); break;
       case "auto": {
