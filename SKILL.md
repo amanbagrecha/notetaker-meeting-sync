@@ -11,6 +11,10 @@ Circleback / Notion / Google Calendar) and writes `.fused/data/inbox/<date>.json
 that into the day page on its next call, keeping ticks, edits and hand-added to-dos. To-dos are taken from
 each meeting once — on the first sync after it has ended with notes (stamped `todos_at` on the meeting); later
 syncs refresh the meeting but ignore its to-dos, so deleted or reworded ones never come back.
+A day is finished (stamped `closed_at`) once a sync that ran after the day was over read its Wispr Flow notes
+and found no recording still waiting for them. Every sync covers today plus each unfinished day of the last 14,
+so a day missed or synced before its evening meetings ended is picked up by the next sync. A sync only removes
+meetings from sources it read: when Google Calendar was unavailable, the calendar meetings found earlier stay.
 
 To-dos the user picks by hand can become tickets in the user's Notion ticket database: `notion.py` marks them queued
 and returns a Claude task prompt; that task (Notion connector) reads the database schema, writes a proper ticket
@@ -33,7 +37,7 @@ notes of that meeting's to-dos as context for its AI call.
 ## notebook.py
 Returns the page index and one day page. Merges any finished sync and Notion results first (writes `.fused/data/days/`).
 - Args: `date` (str, "YYYY-MM-DD", default "" = index only)
-- Returns: `{"today": str, "attach_dir": str (absolute path of the image attachments folder), "index": [{"date", "summary", "synced_at", "n_meetings", "meetings": [...], "todos": [{"id", "text", "done", "priority", "due", "meeting_id", "meeting_title", "notion", "note_count", "note_at"}]}], "day": {"date", "summary", "meetings": [...], "todos": [...], "synced_at", "sources", "warnings"} | null, "merged": [str], "problems": [str], "inbox_pending": [str], "settings": {...}, "sync": {...}}`
+- Returns: `{"today": str, "unsynced": [str] (earlier days of the last 14 not finished yet), "attach_dir": str (absolute path of the image attachments folder), "index": [{"date", "summary", "synced_at", "n_meetings", "meetings": [...], "todos": [{"id", "text", "done", "priority", "due", "meeting_id", "meeting_title", "notion", "note_count", "note_at"}]}], "day": {"date", "summary", "meetings": [...], "todos": [...], "synced_at", "closed_at", "sources", "warnings"} | null, "merged": [str], "problems": [str], "inbox_pending": [str], "settings": {...}, "sync": {...}}`
 - Example: `{"action":"py","app":"notetaker-meeting-sync","file":"notebook.py","args":{"date":"2026-10-07"}}`
 
 ## todos.py
@@ -49,8 +53,8 @@ Reads or changes the notes thread inside one to-do. `add`/`edit`/`delete` write 
 - Example: `{"action":"py","app":"notetaker-meeting-sync","file":"notes.py","args":{"date":"2026-10-07","todo_id":"s-1a2b3c4d5e6f","op":"add","text":"Vasu wants the deck by Friday: https://docs.example.com/deck"}}`
 
 ## sync.py
-Plans a meeting sync and returns the Claude task prompt; also stores the auto-sync settings. Writes `.fused/data/sync.json` (request log) and `.fused/data/settings.json`. It does not start the task itself — the page does that with `fused.tasks.create`.
-- Args: `op` (str, default "plan": "plan" | "request" | "mark" | "settings"), `dates` (str, comma-separated "YYYY-MM-DD", for request), `request_id` (str, for mark), `entry_id` (str, for mark), `auto_sync` (str "true"/"false", for settings), `interval_min` (int, for settings, default 0 = unchanged)
+Plans a meeting sync and returns the Claude task prompt; also stores the auto-sync settings. `request` syncs today, every unfinished day of the last 14 and any `dates` given; `plan` (auto-sync) does the same but skips days asked for within the last few hours. Writes `.fused/data/sync.json` (request log) and `.fused/data/settings.json`. It does not start the task itself — the page does that with `fused.tasks.create`.
+- Args: `op` (str, default "plan": "plan" | "request" | "mark" | "settings"), `dates` (str, comma-separated "YYYY-MM-DD", for request: extra days to sync again, default ""), `request_id` (str, for mark), `entry_id` (str, for mark), `auto_sync` (str "true"/"false", for settings), `interval_min` (int, for settings, default 0 = unchanged)
 - Returns: plan/request → `{"dates": [str], "prompt": str, "request_id": str | null}`; settings → `{"settings": {"auto_sync": bool, "interval_min": int}}`; mark → `{"ok": true}`
 - Example: `{"action":"py","app":"notetaker-meeting-sync","file":"sync.py","args":{"op":"request","dates":"2026-10-07"}}`
 
