@@ -26,4 +26,5 @@ def main(date: str = ""):
         "settings": S.load_settings(),
         "attach_dir": S.ATTACH,
         "sync": S.load_sync_log(),
+        "unsynced": S.unsynced_days(_date.today()),
     }

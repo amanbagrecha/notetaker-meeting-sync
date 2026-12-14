@@ -1,7 +1,7 @@
 import os
 import sys
 import uuid
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _store as S  # noqa: E402
@@ -10,40 +10,62 @@ OPS = ("plan", "request", "mark", "settings")
 
 PROMPT = """You are the background sync agent for the "Meeting Notebook" app in {app_dir}.
 
-Job: for each date below, collect the meetings the user had that day and pull out the to-dos THEY personally own.
-Dates (local time, {tz}): {dates}
+Job: bring the notebook up to date. For each date below, collect the meetings the user had that day and pull out
+the to-dos THEY personally own. Earlier dates are days the app has not finished yet: never synced, or last synced
+before the day was over.
+Dates (local time, {tz}, UTC{offset}): {dates}
 Now: {now}
 
-Where to look — always read BOTH of these and combine them:
-1. Google Calendar (the claude.ai Google Calendar connector, list_events on the primary calendar for the whole
-   local day): the schedule — every meeting the user is invited to, including ones later today that haven't
-   happened yet. Skip events the user declined and non-meeting blocks (out of office, focus time, working
-   location). Wispr Flow's own calendar mirror can be empty; don't rely on it for the schedule.
-2. Wispr Flow (Notetaker MCP): meeting summaries, notes, transcripts and extracted tasks. Its tools have "wispr" in
-   their names — load them with ToolSearch("wispr"). Use its account/identity tool to learn who the user is, so
-   you can tell their action items from everyone else's.
-Match each Wispr Flow recording to the calendar event it overlaps in time (or whose title it clearly matches).
-A matched pair is ONE meeting: id = the calendar event id, title = the calendar title, attendees from the
-calendar, url = the Wispr Flow share link, source "wispr-flow", and the summary/discussed/decisions/details/to-dos
-from Wispr Flow. Recordings with no calendar event go in with their Wispr Flow id. Calendar events with no
-recording go in with source "google-calendar", url = the event's htmlLink, empty lists and a "notes" line: "Scheduled —
-hasn't happened yet." if it starts after now, else "No Wispr Flow recording for this meeting."
-If Wispr Flow is not connected, try Circleback, then Notion meeting notes, for the notes and say so in "warnings";
-if Google Calendar is not connected, say that in "warnings" too. List every source you used in "sources".
-Never invent discussion points or tasks.
+Work through all the dates together, not one by one:
+1. Wispr Flow (meeting notes, transcripts): load its tools with ToolSearch("wispr"). Call search_meetings ONCE for
+   the whole range: since = {first}T00:00:00{offset}, until = {until}T00:00:00{offset}, sort "start", limit 50, and
+   fetch the next page while has_more is true. Group the recordings by their local start date.
+2. Google Calendar (the schedule): load it with ToolSearch("select:mcp__claude_ai_Google_Calendar__list_events") and
+   call list_events ONCE for the same range on the primary calendar, fetching further pages if there are any.
+   Skip events the user declined and non-meeting blocks (out of office, focus time, working location).
+   This connector is often unavailable in background runs. If ToolSearch doesn't find it, or the call says it
+   "needs to be connected", carry on without it: don't look for the schedule in Notion Calendar, Circleback or
+   Wispr Flow's search_calendar_events (none of them has a calendar connected), leave "google-calendar" out of
+   "sources" and add the warning "Google Calendar wasn't available, so meetings without a recording may be
+   missing." The app keeps the calendar meetings earlier syncs found.
+3. Call get_meeting only for recordings the notebook doesn't have yet or that are not marked "to-dos taken" below.
+   If a Wispr Flow call fails with a connection error, retry it once.
+If the Wispr Flow tools are missing altogether, try Circleback, then Notion meeting notes, and say so in
+"warnings". List a source in "sources" only if you read it successfully: the app syncs a day again until it has
+read that day's notes. Never invent discussion points or tasks.
 
-For EACH date write exactly one file with the Write tool (it creates folders; you need no shell):
+Who the user is: Google Calendar marks the user's own attendee entry with self: true, and Wispr Flow's
+get_meeting_participants_enriched gives the account's email (user.email). Wispr Flow has no account or identity tool.
+
+Match each recording to the calendar event it overlaps in time (or whose title it clearly matches). A matched pair
+is ONE meeting: id = the calendar event id, title = the calendar title, attendees from the calendar,
+recording_id = the Wispr Flow meeting id, url = the Wispr Flow share link, source "wispr-flow", and the
+summary/discussed/decisions/details/to-dos from Wispr Flow. Recordings with no calendar event go in with id and
+recording_id = their Wispr Flow id. Calendar events with no recording go in with source "google-calendar",
+recording_id null, url = the event's htmlLink, empty lists and a "notes" line: "Scheduled — hasn't happened yet."
+if it starts after now, else "No Wispr Flow recording for this meeting."
+
+What the notebook already has for these dates. When you list one of these meetings again, keep its id:
+{known}
+A meeting marked "to-dos taken" is finished: don't call get_meeting for it and write no to-dos for it; list it with
+only id, title, start, end, source, url and recording_id, and the app keeps its notes and details.
+
+Output: for EACH date write exactly one file with the Write tool (it creates folders; you need no shell), also for
+a date with no meetings (empty lists), because that file is how the app knows the day is done:
   {inbox}/<YYYY-MM-DD>.json
+Write each file once, complete, as soon as its date is finished. The app picks it up and moves it within a minute,
+so never read, edit or rewrite it afterwards, and don't open the app's other files.
 
 File shape (JSON, no comments):
 {{
   "date": "YYYY-MM-DD",
-  "synced_at": "<now, ISO 8601 with UTC offset>",
+  "synced_at": "{now}",
   "sources": ["google-calendar", "wispr-flow"],
   "summary": "<one sentence about the day>",
   "warnings": [],
   "meetings": [{{
-    "id": "<stable id from the source; else date + slug of the title>",
+    "id": "<calendar event id, else Wispr Flow id, else date + slug of the title>",
+    "recording_id": "<Wispr Flow meeting id, or null>",
     "title": "...",
     "start": "HH:MM", "end": "HH:MM",
     "attendees": ["First Last"],
@@ -65,47 +87,32 @@ File shape (JSON, no comments):
 }}
 
 To-do rules: take to-dos only from meetings that have ended and have notes — none for scheduled, in-progress or
-unrecorded meetings. Each meeting's to-dos are taken once. These meetings already had theirs taken: still list them
-under "meetings", but write no to-dos for them and don't re-read their transcripts (the app ignores any you send):
-{taken}
-Only items the user committed to, was assigned, or clearly has to follow up on — not other people's
-tasks. Wispr Flow often labels people "Speaker 1/2/…" and the numbering can change within one transcript; when a
-next step is assigned to a speaker number, read the transcript (get_meeting with view_transcript) to work out
-which speaker is the user before keeping or dropping it. Do not copy transcripts into the file. Merge duplicates.
-Re-syncing a date is normal; always list every meeting of that date — meetings you leave out are removed from the page.
+unrecorded meetings, and none for meetings marked "to-dos taken" (the app ignores any you send). Only items the
+user committed to, was assigned, or clearly has to follow up on — not other people's tasks. Wispr Flow often
+labels people "Speaker 1/2/…" and the numbering can change within one transcript; when a next step is assigned
+to a speaker number, read the transcript (get_meeting with view_transcript) to work out which speaker is the user
+before keeping or dropping it. Do not copy transcripts into the file. Merge duplicates. Always list every meeting
+of a date: meetings you leave out are removed from the page.
 
 Touch nothing else: no other files, no git, no messages or emails to anyone. Finish with one line per date:
-meetings found, to-dos written, source used.
+meetings found, to-dos written, sources used.
 """
 
 
-def _parse(ts):
-    if not ts:
-        return None
-    try:
-        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return dt if dt.tzinfo else dt.astimezone()
-
-
 def _due_dates(settings, log, now):
-    """Yesterday until it has been synced after midnight; today every interval from 08:00."""
+    """Unfinished earlier days not asked for within the retry window; today every interval from 08:00."""
     today = now.date()
     interval = timedelta(minutes=max(15, int(settings.get("interval_min") or 90)))
     retry = max(interval, timedelta(hours=3))
-    midnight = datetime.combine(today, time.min).astimezone()
     out = []
-
-    y = (today - timedelta(days=1)).isoformat()
-    y_sync = _parse(S.load_day(y).get("synced_at"))
-    y_req = _parse(log["last_request"].get(y))
-    if (not y_sync or y_sync < midnight) and (not y_req or now - y_req >= retry):
-        out.append(y)
+    for d in S.unsynced_days(today):
+        req = S.parse_dt(log["last_request"].get(d))
+        if not req or now - req >= retry:
+            out.append(d)
 
     t = today.isoformat()
     if now.hour >= 8:
-        seen = [x for x in (_parse(S.load_day(t).get("synced_at")), _parse(log["last_request"].get(t))) if x]
+        seen = [x for x in (S.parse_dt(S.load_day(t).get("synced_at")), S.parse_dt(log["last_request"].get(t))) if x]
         if not seen or now - max(seen) >= interval:
             out.append(t)
     return out
@@ -121,14 +128,34 @@ def _record(log, dates, trigger, now):
     return rid
 
 
-def _taken(dates):
-    rows = ['  %s %s "%s" (id %s)' % (d, m.get("start") or "", m.get("title") or "", m["id"])
-            for d in dates for m in S.load_day(d)["meetings"] if S.todos_taken(m, d)]
-    return "\n".join(rows) or "  (none yet)"
+def _state(d, m):
+    if S.todos_taken(m, d):
+        return "to-dos taken"
+    if m.get("source") == "google-calendar":
+        return "calendar only, no recording yet"
+    return "to-dos not taken yet"
+
+
+def _known(dates):
+    rows = []
+    for d in dates:
+        day = S.load_day(d)
+        if not day["meetings"]:
+            continue
+        rows.append("  %s (last synced %s):" % (d, day.get("synced_at") or "never"))
+        for m in day["meetings"]:
+            rec = m.get("recording_id")
+            rows.append('    %s-%s "%s" id %s%s · %s' % (
+                m.get("start") or "?", m.get("end") or "?", m.get("title") or "", m["id"],
+                " recording_id %s" % rec if rec else "", _state(d, m)))
+    return "\n".join(rows) or "  (nothing yet)"
 
 
 def _prompt(dates, now):
-    return PROMPT.format(app_dir=S.APP_DIR, inbox=S.INBOX, dates=", ".join(dates), taken=_taken(dates),
+    off = now.strftime("%z")
+    until = (date.fromisoformat(dates[-1]) + timedelta(days=1)).isoformat()
+    return PROMPT.format(app_dir=S.APP_DIR, inbox=S.INBOX, dates=", ".join(dates), known=_known(dates),
+                         first=dates[0], until=until, offset=off[:3] + ":" + off[3:],
                          tz=now.tzname() or "local", now=now.isoformat(timespec="seconds"))
 
 
@@ -163,9 +190,8 @@ def main(op: str = "plan", dates: str = "", request_id: str = "", entry_id: str 
             todo = _due_dates(settings, log, now)
             trigger = "auto"
         else:
-            todo = sorted({S.check_date(d) for d in dates.split(",") if d.strip()})
-            if not todo:
-                raise ValueError("dates is required, e.g. 2026-10-07")
+            asked = {S.check_date(d) for d in dates.split(",") if d.strip()}
+            todo = sorted(asked | set(S.unsynced_days(now.date())) | {now.date().isoformat()})
             trigger = "manual"
         if not todo:
             return {"dates": [], "prompt": "", "request_id": None}
